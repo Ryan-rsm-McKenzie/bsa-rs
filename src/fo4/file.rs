@@ -10,7 +10,7 @@ use crate::{
 };
 use core::{
     fmt::{self, Debug, Display, Formatter},
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     ops::{Index, IndexMut, Range, RangeBounds},
     result,
 };
@@ -570,7 +570,6 @@ impl GNMF {
         [6],
         1 << 24,
     }
-    #[allow(dead_code)]
     fn block_size(&self) -> Result<usize> {
         // https://learn.microsoft.com/en-us/windows/win32/direct3d11/texture-block-compression-in-direct3d-11
         match self.surface_format() {
@@ -769,8 +768,8 @@ fn dx10_header_from_dds(header: &DdsHeader) -> Result<DdsDx10Header> {
 impl TryFrom<&DdsHeader> for GNMF {
     type Error = Error;
 
-    fn try_from(header: &DdsHeader) -> Result<Self> {
-        let dx10 = dx10_header_from_dds(header)?;
+    fn try_from(value: &DdsHeader) -> Result<Self> {
+        let dx10 = dx10_header_from_dds(value)?;
         let (surface_format, channel_type) = match dx10.dxgi_format {
             DxgiFormat::R8G8B8A8_UNORM => (SurfaceFormat::FORMAT_8_8_8_8, ChannelType::UNORM),
             DxgiFormat::R8G8B8A8_UNORM_SRGB => (SurfaceFormat::FORMAT_8_8_8_8, ChannelType::SRGB),
@@ -813,8 +812,8 @@ impl TryFrom<&DdsHeader> for GNMF {
         };
         let last_array_slice = array_size.checked_sub(1).ok_or(Error::NotImplemented)?;
 
-        let mut result = Self::default();
-        _ = result
+        let mut this = Self::default();
+        _ = this
             .with_surface_format(surface_format)
             .with_channel_type(channel_type)
             .with_width(dx10.width.checked_sub(1).ok_or(Error::NotImplemented)?)
@@ -828,16 +827,16 @@ impl TryFrom<&DdsHeader> for GNMF {
                     .ok_or(Error::NotImplemented)?,
             )
             .with_last_array_slice_index(last_array_slice);
-        Ok(result)
+        Ok(this)
     }
 }
 
 impl TryFrom<&GNMF> for DdsHeader {
     type Error = Error;
 
-    fn try_from(gnmf: &GNMF) -> Result<Self> {
-        let surface_format = gnmf.surface_format();
-        let channel_type = gnmf.channel_type();
+    fn try_from(value: &GNMF) -> Result<Self> {
+        let surface_format = value.surface_format();
+        let channel_type = value.channel_type();
         let dxgi_format = match (surface_format, channel_type) {
             (SurfaceFormat::FORMAT_8_8_8_8, ChannelType::UNORM) => DxgiFormat::R8G8B8A8_UNORM,
             (SurfaceFormat::FORMAT_8_8_8_8, ChannelType::SRGB) => DxgiFormat::R8G8B8A8_UNORM_SRGB,
@@ -860,7 +859,7 @@ impl TryFrom<&GNMF> for DdsHeader {
             _ => return Err(Error::NotImplemented),
         };
 
-        let texture_type = gnmf.texture_type();
+        let texture_type = value.texture_type();
         let is_cube_map = texture_type == TextureType::CUBEMAP;
         let resource_dimension = match texture_type {
             TextureType::TYPE_1D => ResourceDimension::Texture1D,
@@ -868,8 +867,8 @@ impl TryFrom<&GNMF> for DdsHeader {
             TextureType::TYPE_3D => ResourceDimension::Texture3D,
             _ => return Err(Error::NotImplemented),
         };
-        let first_array_slice = gnmf.base_array_slice_index();
-        let last_array_slice = gnmf.last_array_slice_index();
+        let first_array_slice = value.base_array_slice_index();
+        let last_array_slice = value.last_array_slice_index();
         let array_count = last_array_slice
             .checked_sub(first_array_slice)
             .and_then(|count| count.checked_add(1))
@@ -882,10 +881,14 @@ impl TryFrom<&GNMF> for DdsHeader {
         } else {
             array_count
         };
-        let width = gnmf.width() + 1;
-        let height = gnmf.height() + 1;
-        let depth = gnmf.depth() + 1;
-        let mipmaps = gnmf.last_mip_level() + 1;
+        let width = value.width() + 1;
+        let height = value.height() + 1;
+        let depth = value.depth() + 1;
+        let mipmaps = value
+            .last_mip_level()
+            .checked_sub(value.base_mip_level())
+            .and_then(|levels| levels.checked_add(1))
+            .ok_or(Error::NotImplemented)?;
 
         Ok(Self::Dx10(DdsDx10Header {
             height,
@@ -961,8 +964,6 @@ fn dds_surfaces(layout: DataLayout) -> (PixelInfo, Vec<DdsSurface>) {
     }
 }
 
-// Retained for the currently unsupported GNMF file path.
-#[allow(dead_code)]
 mod swizzle {
     // https://github.com/tge-was-taken/GFD-Studio/blob/dad6c2183a6ec0716c3943b71991733bfbd4649d/GFDLibrary/Textures/Swizzle/SwizzleUtilities.cs#L9
     fn morton(t: usize, sx: usize, sy: usize) -> usize {
@@ -1266,17 +1267,22 @@ impl<'bytes> File<'bytes> {
     fn make_chunks(
         data: &[u8],
         data_offset: usize,
-        dds_header: &DdsHeader,
+        metadata: &DdsHeader,
         layout: DataLayout,
         options: &ReadOptions,
     ) -> Result<Vec<Chunk<'bytes>>> {
         let (pixel_info, images) = dds_surfaces(layout);
-        let mip_count = usize::try_from(dds_header.mipmap_count().get())?;
-        let last_mip = mip_count - 1;
 
         let chunk_from_mips = |range: Range<usize>| -> Result<Chunk<'bytes>> {
-            let start_mip = range.start.min(last_mip).try_into()?;
-            let end_mip = (range.end - 1).min(last_mip).try_into()?;
+            let try_clamp = |num: usize| -> Result<u16> {
+                let result = usize::min(
+                    usize::try_from(metadata.mipmap_count().get())?.saturating_sub(1),
+                    num,
+                )
+                .try_into()?;
+                Ok(result)
+            };
+            let mips = try_clamp(range.start)?..=try_clamp(range.end - 1)?;
             let mut bytes = Vec::new();
             for image in &images[range] {
                 let offset = usize::try_from(image.offset)?;
@@ -1292,60 +1298,63 @@ impl<'bytes> File<'bytes> {
             }
             Ok(Chunk {
                 bytes: CompressableBytes::from_owned(bytes.into(), None),
-                mips: Some(start_mip..=end_mip),
+                mips: Some(mips),
             })
         };
 
-        let chunks = if images.is_empty() {
-            Vec::new()
-        } else if dds_header.is_cube_map() {
-            vec![chunk_from_mips(0..images.len())?]
-        } else {
-            let pitch_size = Size::new(
-                options.mip_chunk_width.try_into()?,
-                options.mip_chunk_height.try_into()?,
-            );
-            let chunk_size = pixel_info
-                .surface_bytes(pitch_size)
-                .ok_or(Error::IntegralOverflow)?;
-
-            let mut chunks = Vec::with_capacity(4);
-            let mut size = 0_u64;
-            let mut start = 0;
-            let mut stop = 0;
-            loop {
-                let image_size = images[stop].len;
-                if size == 0
-                    || size
-                        .checked_add(image_size)
-                        .ok_or(Error::IntegralOverflow)?
-                        < chunk_size
-                {
-                    size += image_size;
-                } else {
-                    chunks.push(chunk_from_mips(start..stop)?);
-                    start = stop;
-                    size = image_size;
-                }
-
-                if chunks.len() == 3 {
-                    break;
-                }
-
-                stop += 1;
-                if stop == images.len() {
-                    break;
-                }
-            }
-
-            if stop < images.len() {
-                chunks.push(chunk_from_mips(stop..images.len())?);
+        let chunks = if let Some(images_len) = NonZeroUsize::new(images.len()) {
+            if metadata.is_cube_map() {
+                let chunk = chunk_from_mips(0..images_len.get())?;
+                [chunk].into_iter().collect()
             } else {
-                chunks.push(chunk_from_mips(start..stop)?);
-            }
+                let pitch_size = Size::new(
+                    options.mip_chunk_width.try_into()?,
+                    options.mip_chunk_height.try_into()?,
+                );
+                let pitch = pixel_info
+                    .surface_bytes(pitch_size)
+                    .ok_or(Error::IntegralOverflow)?;
 
-            debug_assert!(chunks.len() <= 4);
-            chunks
+                let mut v = Vec::with_capacity(4);
+                let mut size = 0_u64;
+                let mut start = 0;
+                let mut stop = 0;
+                loop {
+                    let image = &images[stop];
+                    if size == 0
+                        || size.checked_add(image.len).ok_or(Error::IntegralOverflow)? < pitch
+                    {
+                        size += image.len;
+                    } else {
+                        let chunk = chunk_from_mips(start..stop)?;
+                        v.push(chunk);
+                        start = stop;
+                        size = image.len;
+                    }
+
+                    if v.len() == 3 {
+                        break;
+                    }
+
+                    stop += 1;
+                    if stop == images_len.get() {
+                        break;
+                    }
+                }
+
+                if stop < images_len.get() {
+                    let chunk = chunk_from_mips(stop..images_len.get())?;
+                    v.push(chunk);
+                } else {
+                    let chunk = chunk_from_mips(start..stop)?;
+                    v.push(chunk);
+                }
+
+                debug_assert!(v.len() <= 4);
+                v
+            }
+        } else {
+            Vec::new()
         };
 
         Ok(chunks)
@@ -1359,33 +1368,96 @@ impl<'bytes> File<'bytes> {
         let file_len = u64::try_from(data.len())?;
         let mut reader = Cursor::new(data);
         let parse_options = ParseOptions::new_permissive(Some(file_len));
-        let dds_header = DdsHeader::read(&mut reader, &parse_options)
+        let meta = DdsHeader::read(&mut reader, &parse_options)
             .map_err(|error| Error::Dds(error.into()))?;
-        let layout = DataLayout::from_header(&dds_header)?;
-        let dx10_header = dds_header
+        let layout = DataLayout::from_header(&meta)?;
+        let dx10_header = meta
             .dx10()
             .cloned()
-            .or_else(|| dds_header.dx9().and_then(Dx9Header::to_dx10))
+            .or_else(|| meta.dx9().and_then(Dx9Header::to_dx10))
             .ok_or(Error::NotImplemented)?;
         let header = DX10 {
-            height: dds_header.height().try_into()?,
-            width: dds_header.width().try_into()?,
-            mip_count: dds_header.mipmap_count().get().try_into()?,
+            height: meta.height().try_into()?,
+            width: meta.width().try_into()?,
+            mip_count: meta.mipmap_count().get().try_into()?,
             format: u32::from(dx10_header.dxgi_format).try_into()?,
-            flags: dds_header.is_cube_map().into(),
+            flags: meta.is_cube_map().into(),
             tile_mode: 8,
         };
 
         let chunks = Self::make_chunks(
             data,
             usize::try_from(reader.position())?,
-            &dds_header,
+            &meta,
             layout,
             options,
         )?;
         Ok(Self {
             chunks,
             header: header.into(),
+        })
+    }
+
+    #[allow(unused)]
+    fn read_gnmf<In>(stream: &mut In, options: &ReadOptions) -> Result<Self>
+    where
+        In: ?Sized + Source<'bytes>,
+    {
+        let data = stream.as_bytes();
+        let file_len = u64::try_from(data.len())?;
+        let mut reader = Cursor::new(data);
+        let parse_options = ParseOptions::new_permissive(Some(file_len));
+        let metadata = DdsHeader::read(&mut reader, &parse_options)
+            .map_err(|error| Error::Dds(error.into()))?;
+        let layout = DataLayout::from_header(&metadata)?;
+        let gnmf = {
+            let mut gnmf: GNMF = (&metadata).try_into()?;
+            let len: usize = layout.data_len().try_into()?;
+            gnmf.metadata[7] = len.try_into()?;
+            gnmf
+        };
+
+        let mut chunks = Self::make_chunks(
+            data,
+            usize::try_from(reader.position())?,
+            &metadata,
+            layout,
+            options,
+        )?;
+        let pixel_info = layout.pixel_info();
+        let mut scratch_buffer = Vec::new();
+        let mut width: usize = metadata.width().try_into()?;
+        let mut height: usize = metadata.height().try_into()?;
+        let block_size = gnmf.block_size()?;
+
+        for chunk in &mut chunks {
+            let mips = chunk.mips.as_ref().expect("GNMF chunks should have mips");
+            let mut unswizzled_bytes = Vec::new();
+            let mut offset = 0;
+            for _ in mips.clone() {
+                let pitch = usize::try_from(
+                    pixel_info
+                        .surface_bytes(Size::new(width.try_into()?, height.try_into()?))
+                        .ok_or(Error::IntegralOverflow)?,
+                )?;
+                swizzle::ps4::swizzle(
+                    &chunk.as_bytes()[offset..offset + pitch],
+                    &mut scratch_buffer,
+                    width,
+                    height,
+                    block_size,
+                );
+                unswizzled_bytes.extend_from_slice(&scratch_buffer);
+                offset += pitch;
+                width = usize::max(1, width / 2);
+                height = usize::max(1, height / 2);
+            }
+            chunk.bytes = CompressableBytes::from_owned(unswizzled_bytes.into_boxed_slice(), None);
+        }
+
+        Ok(Self {
+            chunks,
+            header: gnmf.into(),
         })
     }
 
@@ -1404,7 +1476,7 @@ impl<'bytes> File<'bytes> {
         Out: ?Sized + Write,
     {
         let is_cubemap = (dx10.flags & 1) != 0;
-        let dx10_header = DdsDx10Header {
+        let meta = DdsDx10Header {
             height: dx10.height.into(),
             width: dx10.width.into(),
             depth: None,
@@ -1420,12 +1492,68 @@ impl<'bytes> File<'bytes> {
             array_size: 1,
             alpha_mode: AlphaMode::Unknown,
         };
-        let header = dx10_header
+        let header = meta
             .to_dx9()
             .map(DdsHeader::Dx9)
-            .unwrap_or(DdsHeader::Dx10(dx10_header));
+            .unwrap_or(DdsHeader::Dx10(meta));
         header.write(&mut stream)?;
         self.write_gnrl(stream, options)
+    }
+
+    #[allow(unused)]
+    fn write_gnmf<Out>(
+        &self,
+        mut stream: &mut Out,
+        options: WriteOptions,
+        gnmf: &GNMF,
+    ) -> Result<()>
+    where
+        Out: ?Sized + Write,
+    {
+        let metadata: DdsHeader = gnmf.try_into()?;
+        let layout = DataLayout::from_header(&metadata)?;
+        metadata.write(&mut stream)?;
+        let pixel_info = layout.pixel_info();
+        let mut bytes_buffer = Vec::new();
+        let options: ChunkCompressionOptions = options.into();
+        let mut unswizzled_bytes = Vec::new();
+        let mut width: usize = metadata.width().try_into()?;
+        let mut height: usize = metadata.height().try_into()?;
+        let block_size = gnmf.block_size()?;
+
+        for chunk in self {
+            let mut offset = 0;
+            let Some(mips) = chunk.mips.as_ref() else {
+                return Err(Error::FormatMismatch);
+            };
+            let swizzled_bytes = if chunk.is_compressed() {
+                bytes_buffer.clear();
+                chunk.decompress_into(&mut bytes_buffer, &options)?;
+                &bytes_buffer
+            } else {
+                chunk.as_bytes()
+            };
+            for _ in mips.clone() {
+                let pitch = usize::try_from(
+                    pixel_info
+                        .surface_bytes(Size::new(width.try_into()?, height.try_into()?))
+                        .ok_or(Error::IntegralOverflow)?,
+                )?;
+                swizzle::ps4::unswizzle(
+                    &swizzled_bytes[offset..offset + pitch],
+                    &mut unswizzled_bytes,
+                    width,
+                    height,
+                    block_size,
+                );
+                stream.write_all(&unswizzled_bytes)?;
+                offset += pitch;
+                width = usize::max(1, width / 2);
+                height = usize::max(1, height / 2);
+            }
+        }
+
+        Ok(())
     }
 
     fn write_gnrl<Out>(&self, stream: &mut Out, options: WriteOptions) -> Result<()>
