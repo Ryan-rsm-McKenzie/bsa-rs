@@ -10,16 +10,19 @@ use crate::{
 };
 use core::{
     fmt::{self, Debug, Display, Formatter},
-    num::NonZeroUsize,
+    num::NonZeroU32,
     ops::{Index, IndexMut, Range, RangeBounds},
-    ptr::NonNull,
-    result, slice,
+    result,
 };
-use directxtex::{
-    ScratchImage, TexMetadata, CP_FLAGS, DDS_FLAGS, DXGI_FORMAT, FORMAT_TYPE, TEX_DIMENSION,
-    TEX_MISC_FLAG,
+use dds::header::{
+    AlphaMode, Dx10Header as DdsDx10Header, Dx9Header, DxgiFormat, Header as DdsHeader, MiscFlags,
+    ParseOptions, ResourceDimension,
 };
-use std::{error, io::Write};
+use dds::{DataLayout, DataRegion, PixelInfo, Size};
+use std::{
+    error,
+    io::{Cursor, Write},
+};
 
 /// File is at chunk capacity.
 pub struct CapacityError<'bytes>(Chunk<'bytes>);
@@ -352,543 +355,192 @@ pub struct GNMF {
     pub metadata: [u32; 8],
 }
 
-macro_rules! bit_field {
-    ($getter:ident, $setter:ident, [$slot:literal], $count:literal << $shift:literal,) => {
-        #[allow(unused)]
-        fn $getter(&self) -> u32 {
-            const MASK: u32 = {
-                let mut i = 0;
-                let mut mask: u32 = 0;
-                while i < $count {
-                    mask = (mask << 1) | 1;
-                    i += 1;
-                }
-                mask << $shift
-            };
-            (self.metadata[$slot] & MASK) >> $shift
-        }
-
-        #[allow(unused)]
-        fn $setter(&mut self, $getter: u32) -> &mut Self {
-            const MASK: u32 = {
-                let mut i = 0;
-                let mut mask: u32 = 0;
-                while i < $count {
-                    mask = (mask << 1) | 1;
-                    i += 1;
-                }
-                mask << $shift
-            };
-            self.metadata[$slot] |= ($getter << $shift) & MASK;
-            self
-        }
-    };
-}
-
-impl GNMF {
-    bit_field! {
-        min_lod_clamp,
-        with_min_lod_clamp,
-        [1],
-        12 << 8,
-    }
-
-    bit_field! {
-        surface_format,
-        with_surface_format,
-        [1],
-        6 << 20,
-    }
-
-    bit_field! {
-        channel_type,
-        with_channel_type,
-        [1],
-        4 << 26,
-    }
-
-    bit_field! {
-        width,
-        with_width,
-        [2],
-        14 << 0,
-    }
-
-    bit_field! {
-        height,
-        with_height,
-        [2],
-        14 << 14,
-    }
-
-    bit_field! {
-        sampler_modulation_factor,
-        with_sampler_modulation_factor,
-        [2],
-        3 << 28,
-    }
-
-    bit_field! {
-        channel_order_x,
-        with_channel_order_x,
-        [3],
-        3 << 0,
-    }
-
-    bit_field! {
-        channel_order_y,
-        with_channel_order_y,
-        [3],
-        3 << 3,
-    }
-
-    bit_field! {
-        channel_order_z,
-        with_channel_order_z,
-        [3],
-        3 << 6,
-    }
-
-    bit_field! {
-        channel_order_w,
-        with_channel_order_w,
-        [3],
-        3 << 9,
-    }
-
-    bit_field! {
-        base_mip_level,
-        with_base_mip_level,
-        [3],
-        4 << 12,
-    }
-
-    bit_field! {
-        last_mip_level,
-        with_last_mip_level,
-        [3],
-        4 << 16,
-    }
-
-    bit_field! {
-        tile_mode,
-        with_tile_mode,
-        [3],
-        5 << 20,
-    }
-
-    bit_field! {
-        padded_to_pow2,
-        with_padded_to_pow2,
-        [3],
-        1 << 25,
-    }
-
-    bit_field! {
-        texture_type,
-        with_texture_type,
-        [3],
-        4 << 28,
-    }
-
-    bit_field! {
-        depth,
-        with_depth,
-        [4],
-        13 << 0,
-    }
-
-    bit_field! {
-        pitch,
-        with_pitch,
-        [4],
-        14 << 13,
-    }
-
-    bit_field! {
-        base_array_slice_index,
-        with_base_array_slice_index,
-        [5],
-        13 << 0,
-    }
-
-    bit_field! {
-        last_array_slice_index,
-        with_last_array_slice_index,
-        [5],
-        13 << 13,
-    }
-
-    bit_field! {
-        min_lod_warning,
-        with_min_lod_warning,
-        [6],
-        12 << 0,
-    }
-
-    bit_field! {
-        mip_stats_counter_index,
-        with_mip_stats_counter_index,
-        [6],
-        8 << 12,
-    }
-
-    bit_field! {
-        mip_stats_enabled,
-        with_mip_stats_enabled,
-        [6],
-        1 << 20,
-    }
-
-    bit_field! {
-        metadata_compression_enabled,
-        with_metadata_compression_enabled,
-        [6],
-        1 << 21,
-    }
-
-    bit_field! {
-        dcc_alpha_on_msb,
-        with_dcc_alpha_on_msb,
-        [6],
-        1 << 22,
-    }
-
-    bit_field! {
-        dcc_color_transform,
-        with_dcc_color_transform,
-        [6],
-        1 << 23,
-    }
-
-    bit_field! {
-        use_alt_tile_mode,
-        with_use_alt_tile_mode,
-        [6],
-        1 << 24,
-    }
-
-    fn block_size(&self) -> Result<usize> {
-        // https://learn.microsoft.com/en-us/windows/win32/direct3d11/texture-block-compression-in-direct3d-11
-        match self.surface_format() {
-            SurfaceFormat::FORMAT_8_8_8_8 => Ok(4),
-            SurfaceFormat::BC1 | SurfaceFormat::BC4 => Ok(8),
-            SurfaceFormat::BC2
-            | SurfaceFormat::BC3
-            | SurfaceFormat::BC5
-            | SurfaceFormat::BC6
-            | SurfaceFormat::BC7 => Ok(16),
-            _ => Err(Error::NotImplemented),
-        }
-    }
-}
-
 impl Default for GNMF {
     fn default() -> Self {
-        let mut this = Self {
-            metadata: Default::default(),
+        Self {
+            metadata: [0, 0, 0x7000_0000, 0x90D0_0FAC, 1, 0, 0, 0],
+        }
+    }
+}
+
+fn set_gnmf_field(
+    metadata: &mut [u32; 8],
+    slot: usize,
+    shift: u32,
+    width: u32,
+    value: u32,
+) -> Result<()> {
+    let value_mask = (1_u32 << width) - 1;
+    if value > value_mask {
+        return Err(Error::IntegralTruncation);
+    }
+    let mask = value_mask << shift;
+    metadata[slot] = (metadata[slot] & !mask) | (value << shift);
+    Ok(())
+}
+
+fn gnmf_field(metadata: &[u32; 8], slot: usize, shift: u32, width: u32) -> u32 {
+    (metadata[slot] >> shift) & ((1_u32 << width) - 1)
+}
+
+fn dx10_header_from_dds(header: &DdsHeader) -> Result<DdsDx10Header> {
+    header
+        .dx10()
+        .cloned()
+        .or_else(|| header.dx9().and_then(Dx9Header::to_dx10))
+        .ok_or(Error::NotImplemented)
+}
+
+impl TryFrom<&DdsHeader> for GNMF {
+    type Error = Error;
+
+    fn try_from(header: &DdsHeader) -> Result<Self> {
+        let dx10 = dx10_header_from_dds(header)?;
+        let (surface_format, channel_type) = match dx10.dxgi_format {
+            DxgiFormat::R8G8B8A8_UNORM => (0xA, 0x0),
+            DxgiFormat::R8G8B8A8_UNORM_SRGB => (0xA, 0x9),
+            DxgiFormat::R8G8B8A8_UINT => (0xA, 0x4),
+            DxgiFormat::R8G8B8A8_SNORM => (0xA, 0x1),
+            DxgiFormat::R8G8B8A8_SINT => (0xA, 0x5),
+            DxgiFormat::BC1_UNORM => (0x23, 0x0),
+            DxgiFormat::BC1_UNORM_SRGB => (0x23, 0x9),
+            DxgiFormat::BC2_UNORM => (0x24, 0x0),
+            DxgiFormat::BC2_UNORM_SRGB => (0x24, 0x9),
+            DxgiFormat::BC3_UNORM => (0x25, 0x0),
+            DxgiFormat::BC3_UNORM_SRGB => (0x25, 0x9),
+            DxgiFormat::BC4_UNORM => (0x26, 0x0),
+            DxgiFormat::BC4_SNORM => (0x26, 0x1),
+            DxgiFormat::BC5_UNORM => (0x27, 0x0),
+            DxgiFormat::BC5_SNORM => (0x27, 0x1),
+            DxgiFormat::BC6H_UF16 | DxgiFormat::BC6H_SF16 => (0x28, 0x7),
+            DxgiFormat::BC7_UNORM => (0x29, 0x0),
+            DxgiFormat::BC7_UNORM_SRGB => (0x29, 0x9),
+            _ => return Err(Error::NotImplemented),
         };
-        _ = this
-            .with_sampler_modulation_factor(SamplerModulationFactor::FACTOR_1_0000)
-            .with_channel_order_x(TextureChannel::X)
-            .with_channel_order_y(TextureChannel::Y)
-            .with_channel_order_z(TextureChannel::Z)
-            .with_channel_order_w(TextureChannel::W)
-            .with_tile_mode(TileMode::THIN_1D_THIN)
-            .with_texture_type(TextureType::TYPE_2D)
-            .with_depth(1);
-        this
+
+        let texture_type = if dx10.is_cube_map() {
+            0xB
+        } else {
+            match dx10.resource_dimension {
+                ResourceDimension::Texture1D => 0x8,
+                ResourceDimension::Texture2D => 0x9,
+                ResourceDimension::Texture3D => 0xA,
+            }
+        };
+        let array_size = if dx10.is_cube_map() {
+            dx10.array_size
+                .checked_mul(6)
+                .ok_or(Error::IntegralOverflow)?
+        } else {
+            dx10.array_size
+        };
+        let last_array_slice = array_size.checked_sub(1).ok_or(Error::NotImplemented)?;
+
+        let mut result = Self::default();
+        set_gnmf_field(&mut result.metadata, 1, 20, 6, surface_format)?;
+        set_gnmf_field(&mut result.metadata, 1, 26, 4, channel_type)?;
+        set_gnmf_field(
+            &mut result.metadata,
+            2,
+            0,
+            14,
+            dx10.width.checked_sub(1).ok_or(Error::NotImplemented)?,
+        )?;
+        set_gnmf_field(
+            &mut result.metadata,
+            2,
+            14,
+            14,
+            dx10.height.checked_sub(1).ok_or(Error::NotImplemented)?,
+        )?;
+        set_gnmf_field(&mut result.metadata, 3, 16, 4, dx10.mipmap_count.get() - 1)?;
+        set_gnmf_field(&mut result.metadata, 3, 28, 4, texture_type)?;
+        set_gnmf_field(
+            &mut result.metadata,
+            4,
+            0,
+            13,
+            dx10.depth
+                .unwrap_or(1)
+                .checked_sub(1)
+                .ok_or(Error::NotImplemented)?,
+        )?;
+        set_gnmf_field(&mut result.metadata, 5, 13, 13, last_array_slice)?;
+        Ok(result)
     }
 }
 
-impl TryFrom<&TexMetadata> for GNMF {
+impl TryFrom<&GNMF> for DdsHeader {
     type Error = Error;
 
-    fn try_from(value: &TexMetadata) -> Result<Self> {
-        let mut this = Self::default();
-        _ = this
-            .with_surface_format(match value.format {
-                DXGI_FORMAT::DXGI_FORMAT_R8G8B8A8_TYPELESS
-                | DXGI_FORMAT::DXGI_FORMAT_R8G8B8A8_UNORM
-                | DXGI_FORMAT::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-                | DXGI_FORMAT::DXGI_FORMAT_R8G8B8A8_UINT
-                | DXGI_FORMAT::DXGI_FORMAT_R8G8B8A8_SNORM
-                | DXGI_FORMAT::DXGI_FORMAT_R8G8B8A8_SINT => SurfaceFormat::FORMAT_8_8_8_8,
-                DXGI_FORMAT::DXGI_FORMAT_BC1_TYPELESS
-                | DXGI_FORMAT::DXGI_FORMAT_BC1_UNORM
-                | DXGI_FORMAT::DXGI_FORMAT_BC1_UNORM_SRGB => SurfaceFormat::BC1,
-                DXGI_FORMAT::DXGI_FORMAT_BC2_TYPELESS
-                | DXGI_FORMAT::DXGI_FORMAT_BC2_UNORM
-                | DXGI_FORMAT::DXGI_FORMAT_BC2_UNORM_SRGB => SurfaceFormat::BC2,
-                DXGI_FORMAT::DXGI_FORMAT_BC3_TYPELESS
-                | DXGI_FORMAT::DXGI_FORMAT_BC3_UNORM
-                | DXGI_FORMAT::DXGI_FORMAT_BC3_UNORM_SRGB => SurfaceFormat::BC3,
-                DXGI_FORMAT::DXGI_FORMAT_BC4_TYPELESS
-                | DXGI_FORMAT::DXGI_FORMAT_BC4_UNORM
-                | DXGI_FORMAT::DXGI_FORMAT_BC4_SNORM => SurfaceFormat::BC4,
-                DXGI_FORMAT::DXGI_FORMAT_BC5_TYPELESS
-                | DXGI_FORMAT::DXGI_FORMAT_BC5_UNORM
-                | DXGI_FORMAT::DXGI_FORMAT_BC5_SNORM => SurfaceFormat::BC5,
-                DXGI_FORMAT::DXGI_FORMAT_BC6H_TYPELESS
-                | DXGI_FORMAT::DXGI_FORMAT_BC6H_UF16
-                | DXGI_FORMAT::DXGI_FORMAT_BC6H_SF16 => SurfaceFormat::BC6,
-                DXGI_FORMAT::DXGI_FORMAT_BC7_TYPELESS
-                | DXGI_FORMAT::DXGI_FORMAT_BC7_UNORM
-                | DXGI_FORMAT::DXGI_FORMAT_BC7_UNORM_SRGB => SurfaceFormat::BC7,
-                _ => return Err(Error::NotImplemented),
-            })
-            .with_channel_type(if value.format.is_srgb() {
-                ChannelType::SRGB
+    fn try_from(gnmf: &GNMF) -> Result<Self> {
+        let surface_format = gnmf_field(&gnmf.metadata, 1, 20, 6);
+        let channel_type = gnmf_field(&gnmf.metadata, 1, 26, 4);
+        let dxgi_format = match (surface_format, channel_type) {
+            (0xA, 0x0) => DxgiFormat::R8G8B8A8_UNORM,
+            (0xA, 0x9) => DxgiFormat::R8G8B8A8_UNORM_SRGB,
+            (0xA, 0x4) => DxgiFormat::R8G8B8A8_UINT,
+            (0xA, 0x1) => DxgiFormat::R8G8B8A8_SNORM,
+            (0xA, 0x5) => DxgiFormat::R8G8B8A8_SINT,
+            (0x23, 0x0) => DxgiFormat::BC1_UNORM,
+            (0x23, 0x9) => DxgiFormat::BC1_UNORM_SRGB,
+            (0x24, 0x0) => DxgiFormat::BC2_UNORM,
+            (0x24, 0x9) => DxgiFormat::BC2_UNORM_SRGB,
+            (0x25, 0x0) => DxgiFormat::BC3_UNORM,
+            (0x25, 0x9) => DxgiFormat::BC3_UNORM_SRGB,
+            (0x26, 0x0) => DxgiFormat::BC4_UNORM,
+            (0x26, 0x1) => DxgiFormat::BC4_SNORM,
+            (0x27, 0x0) => DxgiFormat::BC5_UNORM,
+            (0x27, 0x1) => DxgiFormat::BC5_SNORM,
+            (0x28, _) => DxgiFormat::BC6H_UF16,
+            (0x29, 0x0) => DxgiFormat::BC7_UNORM,
+            (0x29, 0x9) => DxgiFormat::BC7_UNORM_SRGB,
+            _ => return Err(Error::NotImplemented),
+        };
+
+        let texture_type = gnmf_field(&gnmf.metadata, 3, 28, 4);
+        let is_cube_map = texture_type == 0xB;
+        let resource_dimension = match texture_type {
+            0x8 => ResourceDimension::Texture1D,
+            0x9 | 0xB => ResourceDimension::Texture2D,
+            0xA => ResourceDimension::Texture3D,
+            _ => return Err(Error::NotImplemented),
+        };
+        let first_array_slice = gnmf_field(&gnmf.metadata, 5, 0, 13);
+        let last_array_slice = gnmf_field(&gnmf.metadata, 5, 13, 13);
+        let array_count = last_array_slice
+            .checked_sub(first_array_slice)
+            .and_then(|count| count.checked_add(1))
+            .ok_or(Error::NotImplemented)?;
+        let array_size = if is_cube_map {
+            if array_count % 6 != 0 {
+                return Err(Error::NotImplemented);
+            }
+            array_count / 6
+        } else {
+            array_count
+        };
+        let width = gnmf_field(&gnmf.metadata, 2, 0, 14) + 1;
+        let height = gnmf_field(&gnmf.metadata, 2, 14, 14) + 1;
+        let depth = gnmf_field(&gnmf.metadata, 4, 0, 13) + 1;
+        let mipmaps = gnmf_field(&gnmf.metadata, 3, 16, 4) + 1;
+
+        Ok(Self::Dx10(DdsDx10Header {
+            height,
+            width,
+            depth: (resource_dimension == ResourceDimension::Texture3D).then_some(depth),
+            mipmap_count: NonZeroU32::new(mipmaps).ok_or(Error::NotImplemented)?,
+            dxgi_format,
+            resource_dimension,
+            misc_flag: if is_cube_map {
+                MiscFlags::TEXTURE_CUBE
             } else {
-                match value.format.format_data_type() {
-                    FORMAT_TYPE::FORMAT_TYPE_FLOAT => ChannelType::FLOAT,
-                    FORMAT_TYPE::FORMAT_TYPE_UNORM => ChannelType::UNORM,
-                    FORMAT_TYPE::FORMAT_TYPE_SNORM => ChannelType::SNORM,
-                    FORMAT_TYPE::FORMAT_TYPE_UINT => ChannelType::UINT,
-                    FORMAT_TYPE::FORMAT_TYPE_SINT => ChannelType::SINT,
-                    _ => return Err(Error::NotImplemented),
-                }
-            })
-            .with_width((value.width - 1).try_into()?)
-            .with_height((value.height - 1).try_into()?)
-            .with_last_mip_level((value.mip_levels - 1).try_into()?)
-            .with_texture_type(if value.is_cubemap() {
-                TextureType::CUBEMAP
-            } else {
-                match value.dimension {
-                    TEX_DIMENSION::TEX_DIMENSION_TEXTURE1D => TextureType::TYPE_1D,
-                    TEX_DIMENSION::TEX_DIMENSION_TEXTURE2D => TextureType::TYPE_2D,
-                    TEX_DIMENSION::TEX_DIMENSION_TEXTURE3D => TextureType::TYPE_3D,
-                    _ => return Err(Error::NotImplemented),
-                }
-            })
-            .with_depth((value.depth - 1).try_into()?)
-            .with_last_array_slice_index((value.array_size - 1).try_into()?);
-        Ok(this)
+                MiscFlags::empty()
+            },
+            array_size,
+            alpha_mode: AlphaMode::Unknown,
+        }))
     }
-}
-
-impl TryFrom<&GNMF> for TexMetadata {
-    type Error = Error;
-
-    fn try_from(value: &GNMF) -> Result<Self> {
-        let texture_type = value.texture_type();
-        Ok(Self {
-            width: value.width() as usize + 1,
-            height: value.height() as usize + 1,
-            depth: value.depth() as usize + 1,
-            array_size: (value.last_array_slice_index() - value.base_array_slice_index()) as usize
-                + 1,
-            mip_levels: (value.last_mip_level() - value.base_mip_level()) as usize + 1,
-            misc_flags: if texture_type == TextureType::CUBEMAP {
-                TEX_MISC_FLAG::TEX_MISC_TEXTURECUBE.into()
-            } else {
-                0
-            },
-            misc_flags2: 0,
-            format: match (value.surface_format(), value.channel_type()) {
-                (SurfaceFormat::FORMAT_8_8_8_8, ChannelType::UNORM) => {
-                    DXGI_FORMAT::DXGI_FORMAT_R8G8B8A8_UNORM
-                }
-                (SurfaceFormat::FORMAT_8_8_8_8, ChannelType::SRGB) => {
-                    DXGI_FORMAT::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-                }
-                (SurfaceFormat::FORMAT_8_8_8_8, ChannelType::UINT) => {
-                    DXGI_FORMAT::DXGI_FORMAT_R8G8B8A8_UINT
-                }
-                (SurfaceFormat::FORMAT_8_8_8_8, ChannelType::SNORM) => {
-                    DXGI_FORMAT::DXGI_FORMAT_R8G8B8A8_SNORM
-                }
-                (SurfaceFormat::FORMAT_8_8_8_8, ChannelType::SINT) => {
-                    DXGI_FORMAT::DXGI_FORMAT_R8G8B8A8_SINT
-                }
-
-                (SurfaceFormat::BC1, ChannelType::UNORM) => DXGI_FORMAT::DXGI_FORMAT_BC1_UNORM,
-                (SurfaceFormat::BC1, ChannelType::SRGB) => DXGI_FORMAT::DXGI_FORMAT_BC1_UNORM_SRGB,
-
-                (SurfaceFormat::BC2, ChannelType::UNORM) => DXGI_FORMAT::DXGI_FORMAT_BC2_UNORM,
-                (SurfaceFormat::BC2, ChannelType::SRGB) => DXGI_FORMAT::DXGI_FORMAT_BC2_UNORM_SRGB,
-
-                (SurfaceFormat::BC3, ChannelType::UNORM) => DXGI_FORMAT::DXGI_FORMAT_BC3_UNORM,
-                (SurfaceFormat::BC3, ChannelType::SRGB) => DXGI_FORMAT::DXGI_FORMAT_BC3_UNORM_SRGB,
-
-                (SurfaceFormat::BC4, ChannelType::UNORM) => DXGI_FORMAT::DXGI_FORMAT_BC4_UNORM,
-                (SurfaceFormat::BC4, ChannelType::SNORM) => DXGI_FORMAT::DXGI_FORMAT_BC4_SNORM,
-
-                (SurfaceFormat::BC5, ChannelType::UNORM) => DXGI_FORMAT::DXGI_FORMAT_BC5_UNORM,
-                (SurfaceFormat::BC5, ChannelType::SNORM) => DXGI_FORMAT::DXGI_FORMAT_BC5_SNORM,
-
-                (SurfaceFormat::BC6, _) => DXGI_FORMAT::DXGI_FORMAT_BC6H_UF16,
-
-                (SurfaceFormat::BC7, ChannelType::UNORM) => DXGI_FORMAT::DXGI_FORMAT_BC7_UNORM,
-                (SurfaceFormat::BC7, ChannelType::SRGB) => DXGI_FORMAT::DXGI_FORMAT_BC7_UNORM_SRGB,
-
-                _ => return Err(Error::NotImplemented),
-            },
-            dimension: match texture_type {
-                TextureType::TYPE_1D => TEX_DIMENSION::TEX_DIMENSION_TEXTURE1D,
-                TextureType::TYPE_2D | TextureType::CUBEMAP => {
-                    TEX_DIMENSION::TEX_DIMENSION_TEXTURE2D
-                }
-                TextureType::TYPE_3D => TEX_DIMENSION::TEX_DIMENSION_TEXTURE3D,
-                _ => return Err(Error::NotImplemented),
-            },
-        })
-    }
-}
-
-struct ChannelType;
-
-// https://github.com/tge-was-taken/GFD-Studio/blob/dad6c2183a6ec0716c3943b71991733bfbd4649d/GFDLibrary/Textures/GNF/ChannelType.cs#L3
-#[allow(unused)]
-impl ChannelType {
-    const UNORM: u32 = 0x0;
-    const SNORM: u32 = 0x1;
-    const USCALED: u32 = 0x2;
-    const SSCALED: u32 = 0x3;
-    const UINT: u32 = 0x4;
-    const SINT: u32 = 0x5;
-    const SNORM_NO_ZERO: u32 = 0x6;
-    const FLOAT: u32 = 0x7;
-    const SRGB: u32 = 0x9;
-    const UBNORM: u32 = 0xA;
-    const UBNORM_NO_ZERO: u32 = 0xB;
-    const UBINT: u32 = 0xC;
-    const UBSCALED: u32 = 0xD;
-}
-
-struct SamplerModulationFactor;
-
-// https://github.com/tge-was-taken/GFD-Studio/blob/dad6c2183a6ec0716c3943b71991733bfbd4649d/GFDLibrary/Textures/GNF/SamplerModulationFactor.cs#L3
-#[allow(unused)]
-impl SamplerModulationFactor {
-    const FACTOR_0_0000: u32 = 0x0;
-    const FACTOR_0_1250: u32 = 0x1;
-    const FACTOR_0_3125: u32 = 0x2;
-    const FACTOR_0_4375: u32 = 0x3;
-    const FACTOR_0_5625: u32 = 0x4;
-    const FACTOR_0_6875: u32 = 0x5;
-    const FACTOR_0_8750: u32 = 0x6;
-    const FACTOR_1_0000: u32 = 0x7;
-}
-
-struct SurfaceFormat;
-
-// https://github.com/tge-was-taken/GFD-Studio/blob/dad6c2183a6ec0716c3943b71991733bfbd4649d/GFDLibrary/Textures/GNF/SurfaceFormat.cs#L3
-#[allow(unused)]
-impl SurfaceFormat {
-    const INVALID: u32 = 0x0;
-    const FORMAT_8: u32 = 0x1;
-    const FORMAT_16: u32 = 0x2;
-    const FORMAT_8_8: u32 = 0x3;
-    const FORMAT_32: u32 = 0x4;
-    const FORMAT_16_16: u32 = 0x5;
-    const FORMAT_10_11_11: u32 = 0x6;
-    const FORMAT_11_11_10: u32 = 0x7;
-    const FORMAT_10_10_10_2: u32 = 0x8;
-    const FORMAT_2_10_10_10: u32 = 0x9;
-    const FORMAT_8_8_8_8: u32 = 0xA;
-    const FORMAT_32_32: u32 = 0xB;
-    const FORMAT_16_16_16_16: u32 = 0xC;
-    const FORMAT_32_32_32: u32 = 0xD;
-    const FORMAT_32_32_32_32: u32 = 0xE;
-    const FORMAT_5_6_5: u32 = 0x10;
-    const FORMAT_1_5_5_5: u32 = 0x11;
-    const FORMAT_5_5_5_1: u32 = 0x12;
-    const FORMAT_4_4_4_4: u32 = 0x13;
-    const FORMAT_8_24: u32 = 0x14;
-    const FORMAT_24_8: u32 = 0x15;
-    const FORMAT_X24_8_32: u32 = 0x16;
-    const GB_GR: u32 = 0x20;
-    const BG_RG: u32 = 0x21;
-    const FORMAT_5_9_9_9: u32 = 0x22;
-    const BC1: u32 = 0x23;
-    const BC2: u32 = 0x24;
-    const BC3: u32 = 0x25;
-    const BC4: u32 = 0x26;
-    const BC5: u32 = 0x27;
-    const BC6: u32 = 0x28;
-    const BC7: u32 = 0x29;
-    const FMASK_8_S2_F1: u32 = 0x2C;
-    const FMASK_8_S4_F1: u32 = 0x2D;
-    const FMASK_8_S8_F1: u32 = 0x2E;
-    const FMASK_8_S2_F2: u32 = 0x2F;
-    const FMASK_8_S4_F2: u32 = 0x30;
-    const FMASK_8_S4_F4: u32 = 0x31;
-    const FMASK_16_S16_F1: u32 = 0x32;
-    const FMASK_16_S8_F2: u32 = 0x33;
-    const FMASK_32_S16_F2: u32 = 0x34;
-    const FMASK_32_S8_F4: u32 = 0x35;
-    const FMASK_32_S8_F8: u32 = 0x36;
-    const FMASK_64_S16_F4: u32 = 0x37;
-    const FMASK_64_S16_F8: u32 = 0x38;
-    const FORMAT_4_4: u32 = 0x39;
-    const FORMAT_6_5_5: u32 = 0x3A;
-    const FORMAT_1: u32 = 0x3B;
-    const FORMAT_1_REVERSED: u32 = 0x3C;
-}
-
-struct TextureChannel;
-
-// https://github.com/tge-was-taken/GFD-Studio/blob/dad6c2183a6ec0716c3943b71991733bfbd4649d/GFDLibrary/Textures/GNF/TextureChannel.cs#L3
-#[allow(unused)]
-impl TextureChannel {
-    const CONSTANT_0: u32 = 0x0;
-    const CONSTANT_1: u32 = 0x1;
-    const X: u32 = 0x4;
-    const Y: u32 = 0x5;
-    const Z: u32 = 0x6;
-    const W: u32 = 0x7;
-}
-
-struct TextureType;
-
-// https://github.com/tge-was-taken/GFD-Studio/blob/dad6c2183a6ec0716c3943b71991733bfbd4649d/GFDLibrary/Textures/GNF/TextureType.cs#L3
-#[allow(unused)]
-impl TextureType {
-    const TYPE_1D: u32 = 0x8;
-    const TYPE_2D: u32 = 0x9;
-    const TYPE_3D: u32 = 0xA;
-    const CUBEMAP: u32 = 0xB;
-    const TYPE_1D_ARRAY: u32 = 0xC;
-    const TYPE_2D_ARRAY: u32 = 0xD;
-    const TYPE_2D_MSAA: u32 = 0xE;
-    const TYPE_2D_ARRAY_MSAA: u32 = 0xF;
-}
-
-struct TileMode;
-
-// https://github.com/tge-was-taken/GFD-Studio/blob/dad6c2183a6ec0716c3943b71991733bfbd4649d/GFDLibrary/Textures/GNF/TileMode.cs#L6
-#[allow(unused)]
-impl TileMode {
-    const DEPTH_2D_THIN_64: u32 = 0x0;
-    const DEPTH_2D_THIN_128: u32 = 0x1;
-    const DEPTH_2D_THIN_256: u32 = 0x2;
-    const DEPTH_2D_THIN_512: u32 = 0x3;
-    const DEPTH_2D_THIN_1K: u32 = 0x4;
-    const DEPTH_1D_THIN: u32 = 0x5;
-    const DEPTH_2D_THIN_PRT_256: u32 = 0x6;
-    const DEPTH_2D_THIN_PRT_1K: u32 = 0x7;
-    const DISPLAY_LINEAR_ALIGNED: u32 = 0x8;
-    const DISPLAY_1D_THIN: u32 = 0x9;
-    const DISPLAY_2D_THIN: u32 = 0xA;
-    const DISPLAY_THIN_PRT: u32 = 0xB;
-    const DISPLAY_2D_THIN_PRT: u32 = 0xC;
-    const THIN_1D_THIN: u32 = 0xD;
-    const THIN_2D_THIN: u32 = 0xE;
-    const THIN_3D_THIN: u32 = 0xF;
-    const THIN_THIN_PRT: u32 = 0x10;
-    const THIN_2D_THIN_PRT: u32 = 0x11;
-    const THIN_3D_THIN_PRT: u32 = 0x12;
-    const THIN_1D_THICK: u32 = 0x13;
-    const THIN_2D_THICK: u32 = 0x14;
-    const THIN_3D_THICK: u32 = 0x15;
-    const THIN_THICK_PRT: u32 = 0x16;
-    const THIN_2D_THICK_PRT: u32 = 0x17;
-    const THIN_3D_THICK_PRT: u32 = 0x18;
-    const THIN_2DX_THICK: u32 = 0x19;
-    const THIN_3DX_THICK: u32 = 0x1A;
-    const DISPLAY_LINEAR_GENERAL: u32 = 0x1F;
 }
 
 /// Optionally present file header.
@@ -915,99 +567,35 @@ impl From<GNMF> for Header {
     }
 }
 
-mod swizzle {
-    // https://github.com/tge-was-taken/GFD-Studio/blob/dad6c2183a6ec0716c3943b71991733bfbd4649d/GFDLibrary/Textures/Swizzle/SwizzleUtilities.cs#L9
-    fn morton(t: usize, sx: usize, sy: usize) -> usize {
-        let mut num1 = 1;
-        let mut num2 = 1;
-        let mut num3 = t;
-        let mut num4 = sx;
-        let mut num5 = sy;
-        let mut num6 = 0;
-        let mut num7 = 0;
+#[derive(Clone, Copy)]
+struct DdsSurface {
+    offset: u64,
+    len: u64,
+}
 
-        while num4 > 1 || num5 > 1 {
-            if num4 > 1 {
-                num6 += num2 * (num3 & 1);
-                num3 >>= 1;
-                num2 *= 2;
-                num4 >>= 1;
-            }
-            if num5 > 1 {
-                num7 += num1 * (num3 & 1);
-                num3 >>= 1;
-                num1 *= 2;
-                num5 >>= 1;
-            }
+fn collect_surfaces(surfaces: impl IntoIterator<Item = dds::SurfaceDescriptor>) -> Vec<DdsSurface> {
+    surfaces
+        .into_iter()
+        .map(|surface| DdsSurface {
+            offset: surface.data_offset(),
+            len: surface.data_len(),
+        })
+        .collect()
+}
+
+fn dds_surfaces(layout: DataLayout) -> (PixelInfo, Vec<DdsSurface>) {
+    match layout {
+        DataLayout::Texture(texture) => {
+            (texture.pixel_info(), collect_surfaces(texture.iter_mips()))
         }
-
-        num7 * sx + num6
-    }
-
-    pub(crate) mod ps4 {
-        // https://github.com/tge-was-taken/GFD-Studio/blob/dad6c2183a6ec0716c3943b71991733bfbd4649d/GFDLibrary/Textures/Swizzle/PS4SwizzleAlgorithm.cs#L20
-        fn do_swizzle(
-            source: &[u8],
-            destination: &mut Vec<u8>,
-            width: usize,
-            height: usize,
-            block_size: usize,
-            unswizzle: bool,
-        ) {
-            destination.clear();
-            destination.resize_with(source.len(), Default::default);
-            let height_texels = height / 4;
-            let height_texels_aligned = (height_texels + 7) / 8;
-            let width_texels = width / 4;
-            let width_texels_aligned = (width_texels + 7) / 8;
-            let mut data_index = 0;
-
-            for y in 0..height_texels_aligned {
-                for x in 0..width_texels_aligned {
-                    for t in 0..64 {
-                        let pixel_index = super::morton(t, 8, 8);
-                        let div = pixel_index / 8;
-                        let rem = pixel_index % 8;
-                        let y_offset = (y * 8) + div;
-                        let x_offset = (x * 8) + rem;
-
-                        if x_offset < width_texels && y_offset < height_texels {
-                            let dest_pixel_index = y_offset * width_texels + x_offset;
-                            let dest_index = block_size * dest_pixel_index;
-                            let (src, dst) = if unswizzle {
-                                (data_index, dest_index)
-                            } else {
-                                (dest_index, data_index)
-                            };
-                            destination[dst..dst + block_size]
-                                .copy_from_slice(&source[src..src + block_size]);
-                        }
-
-                        data_index += block_size;
-                    }
-                }
-            }
-        }
-
-        pub(crate) fn swizzle(
-            source: &[u8],
-            destination: &mut Vec<u8>,
-            width: usize,
-            height: usize,
-            block_size: usize,
-        ) {
-            do_swizzle(source, destination, width, height, block_size, false);
-        }
-
-        pub(crate) fn unswizzle(
-            source: &[u8],
-            destination: &mut Vec<u8>,
-            width: usize,
-            height: usize,
-            block_size: usize,
-        ) {
-            do_swizzle(source, destination, width, height, block_size, true);
-        }
+        DataLayout::Volume(volume) => (
+            volume.pixel_info(),
+            collect_surfaces(volume.iter_mips().flat_map(|mip| mip.iter_depth_slices())),
+        ),
+        DataLayout::TextureArray(array) => (
+            array.pixel_info(),
+            collect_surfaces(array.iter().flat_map(|texture| texture.iter_mips())),
+        ),
     }
 }
 
@@ -1215,79 +803,89 @@ impl<'bytes> File<'bytes> {
         Ok(this)
     }
 
-    fn make_chunks(scratch: &ScratchImage, options: &ReadOptions) -> Result<Vec<Chunk<'bytes>>> {
-        let metadata = scratch.metadata();
-        let images = scratch.images();
+    fn make_chunks(
+        data: &[u8],
+        data_offset: usize,
+        dds_header: &DdsHeader,
+        layout: DataLayout,
+        options: &ReadOptions,
+    ) -> Result<Vec<Chunk<'bytes>>> {
+        let (pixel_info, images) = dds_surfaces(layout);
+        let mip_count = usize::try_from(dds_header.mipmap_count().get())?;
+        let last_mip = mip_count - 1;
 
-        let chunk_from_mips = |range: Range<usize>| -> Result<Chunk> {
-            let try_clamp = |num: usize| -> Result<u16> {
-                let result = usize::min(metadata.mip_levels.saturating_sub(1), num).try_into()?;
-                Ok(result)
-            };
-            let mips = try_clamp(range.start)?..=try_clamp(range.end - 1)?;
+        let chunk_from_mips = |range: Range<usize>| -> Result<Chunk<'bytes>> {
+            let start_mip = range.start.min(last_mip).try_into()?;
+            let end_mip = (range.end - 1).min(last_mip).try_into()?;
             let mut bytes = Vec::new();
             for image in &images[range] {
-                let ptr = NonNull::new(image.pixels).unwrap_or(NonNull::dangling());
-                let pixels = unsafe { slice::from_raw_parts(ptr.as_ptr(), image.slice_pitch) };
+                let offset = usize::try_from(image.offset)?;
+                let len = usize::try_from(image.len)?;
+                let start = data_offset
+                    .checked_add(offset)
+                    .ok_or(Error::IntegralOverflow)?;
+                let end = start.checked_add(len).ok_or(Error::IntegralOverflow)?;
+                let pixels = data
+                    .get(start..end)
+                    .ok_or_else(|| Error::Io(std::io::ErrorKind::UnexpectedEof.into()))?;
                 bytes.extend_from_slice(pixels);
             }
             Ok(Chunk {
-                // dxtex always allocates internally, so we have to copy bytes and use from_owned here
                 bytes: CompressableBytes::from_owned(bytes.into(), None),
-                mips: Some(mips),
+                mips: Some(start_mip..=end_mip),
             })
         };
 
-        let chunks = if let Some(images_len) = NonZeroUsize::new(images.len()) {
-            if metadata.is_cubemap() {
-                // don't chunk cubemaps
-                let chunk = chunk_from_mips(0..images_len.get())?;
-                [chunk].into_iter().collect()
-            } else {
-                let pitch = metadata.format.compute_pitch(
-                    options.mip_chunk_width,
-                    options.mip_chunk_height,
-                    CP_FLAGS::CP_FLAGS_NONE,
-                )?;
-
-                let mut v = Vec::with_capacity(4);
-                let mut size = 0;
-                let mut start = 0;
-                let mut stop = 0;
-                loop {
-                    let image = &images[stop];
-                    if size == 0 || size + image.slice_pitch < pitch.slice {
-                        size += image.slice_pitch;
-                    } else {
-                        let chunk = chunk_from_mips(start..stop)?;
-                        v.push(chunk);
-                        start = stop;
-                        size = image.slice_pitch;
-                    }
-
-                    if v.len() == 3 {
-                        break;
-                    }
-
-                    stop += 1;
-                    if stop == images_len.get() {
-                        break;
-                    }
-                }
-
-                if stop < images_len.get() {
-                    let chunk = chunk_from_mips(stop..images_len.get())?;
-                    v.push(chunk);
-                } else {
-                    let chunk = chunk_from_mips(start..stop)?;
-                    v.push(chunk);
-                }
-
-                debug_assert!(v.len() <= 4);
-                v
-            }
-        } else {
+        let chunks = if images.is_empty() {
             Vec::new()
+        } else if dds_header.is_cube_map() {
+            vec![chunk_from_mips(0..images.len())?]
+        } else {
+            let pitch_size = Size::new(
+                options.mip_chunk_width.try_into()?,
+                options.mip_chunk_height.try_into()?,
+            );
+            let chunk_size = pixel_info
+                .surface_bytes(pitch_size)
+                .ok_or(Error::IntegralOverflow)?;
+
+            let mut chunks = Vec::with_capacity(4);
+            let mut size = 0_u64;
+            let mut start = 0;
+            let mut stop = 0;
+            loop {
+                let image_size = images[stop].len;
+                if size == 0
+                    || size
+                        .checked_add(image_size)
+                        .ok_or(Error::IntegralOverflow)?
+                        < chunk_size
+                {
+                    size += image_size;
+                } else {
+                    chunks.push(chunk_from_mips(start..stop)?);
+                    start = stop;
+                    size = image_size;
+                }
+
+                if chunks.len() == 3 {
+                    break;
+                }
+
+                stop += 1;
+                if stop == images.len() {
+                    break;
+                }
+            }
+
+            if stop < images.len() {
+                chunks.push(chunk_from_mips(stop..images.len())?);
+            } else {
+                chunks.push(chunk_from_mips(start..stop)?);
+            }
+
+            debug_assert!(chunks.len() <= 4);
+            chunks
         };
 
         Ok(chunks)
@@ -1297,70 +895,37 @@ impl<'bytes> File<'bytes> {
     where
         In: ?Sized + Source<'bytes>,
     {
-        let scratch =
-            ScratchImage::load_dds(stream.as_bytes(), DDS_FLAGS::DDS_FLAGS_NONE, None, None)?;
-        let meta = scratch.metadata();
-        let header: Header = DX10 {
-            height: meta.height.try_into()?,
-            width: meta.width.try_into()?,
-            mip_count: meta.mip_levels.try_into()?,
-            format: meta.format.bits().try_into()?,
-            flags: meta.is_cubemap().into(),
+        let data = stream.as_bytes();
+        let file_len = u64::try_from(data.len())?;
+        let mut reader = Cursor::new(data);
+        let parse_options = ParseOptions::new_permissive(Some(file_len));
+        let dds_header = DdsHeader::read(&mut reader, &parse_options)
+            .map_err(|error| Error::Dds(error.into()))?;
+        let layout = DataLayout::from_header(&dds_header)?;
+        let dx10_header = dds_header
+            .dx10()
+            .cloned()
+            .or_else(|| dds_header.dx9().and_then(Dx9Header::to_dx10))
+            .ok_or(Error::NotImplemented)?;
+        let header = DX10 {
+            height: dds_header.height().try_into()?,
+            width: dds_header.width().try_into()?,
+            mip_count: dds_header.mipmap_count().get().try_into()?,
+            format: u32::from(dx10_header.dxgi_format).try_into()?,
+            flags: dds_header.is_cube_map().into(),
             tile_mode: 8,
-        }
-        .into();
-
-        let chunks = Self::make_chunks(&scratch, options)?;
-        Ok(Self { chunks, header })
-    }
-
-    #[allow(unused)]
-    fn read_gnmf<In>(stream: &mut In, options: &ReadOptions) -> Result<Self>
-    where
-        In: ?Sized + Source<'bytes>,
-    {
-        let scratch =
-            ScratchImage::load_dds(stream.as_bytes(), DDS_FLAGS::DDS_FLAGS_NONE, None, None)?;
-        let metadata = scratch.metadata();
-        let gnmf = {
-            let mut gnmf: GNMF = metadata.try_into()?;
-            let len: usize = scratch.images().iter().map(|x| x.slice_pitch).sum();
-            gnmf.metadata[7] = len.try_into()?;
-            gnmf
         };
 
-        let mut chunks = Self::make_chunks(&scratch, options)?;
-        let mut scratch_buffer = Vec::new();
-        let mut width = metadata.width;
-        let mut height = metadata.height;
-        let block_size = gnmf.block_size()?;
-        for chunk in &mut chunks {
-            let mips = chunk.mips.as_ref().expect("GNMF chunks should have mips");
-            let mut unswizzled_bytes = Vec::new();
-            let mut offset = 0;
-            for _ in mips.clone() {
-                let pitch =
-                    metadata
-                        .format
-                        .compute_pitch(width, height, CP_FLAGS::CP_FLAGS_NONE)?;
-                swizzle::ps4::swizzle(
-                    &chunk.as_bytes()[offset..offset + pitch.slice],
-                    &mut scratch_buffer,
-                    width,
-                    height,
-                    block_size,
-                );
-                unswizzled_bytes.extend_from_slice(&scratch_buffer);
-                offset += pitch.slice;
-                width = usize::max(1, width / 2);
-                height = usize::max(1, height / 2);
-            }
-            chunk.bytes = CompressableBytes::from_owned(unswizzled_bytes.into_boxed_slice(), None);
-        }
-
+        let chunks = Self::make_chunks(
+            data,
+            usize::try_from(reader.position())?,
+            &dds_header,
+            layout,
+            options,
+        )?;
         Ok(Self {
             chunks,
-            header: gnmf.into(),
+            header: header.into(),
         })
     }
 
@@ -1374,79 +939,33 @@ impl<'bytes> File<'bytes> {
         Ok([chunk].into_iter().collect())
     }
 
-    fn write_dx10<Out>(&self, stream: &mut Out, options: WriteOptions, dx10: DX10) -> Result<()>
+    fn write_dx10<Out>(&self, mut stream: &mut Out, options: WriteOptions, dx10: DX10) -> Result<()>
     where
         Out: ?Sized + Write,
     {
         let is_cubemap = (dx10.flags & 1) != 0;
-        let meta = TexMetadata {
-            width: dx10.width.into(),
+        let dx10_header = DdsDx10Header {
             height: dx10.height.into(),
-            depth: 1,
-            array_size: if is_cubemap { 6 } else { 1 },
-            mip_levels: dx10.mip_count.into(),
-            misc_flags: if is_cubemap {
-                TEX_MISC_FLAG::TEX_MISC_TEXTURECUBE.into()
+            width: dx10.width.into(),
+            depth: None,
+            mipmap_count: NonZeroU32::new(dx10.mip_count.into()).ok_or(Error::NotImplemented)?,
+            dxgi_format: DxgiFormat::try_from(u32::from(dx10.format))
+                .map_err(Error::InvalidFormat)?,
+            resource_dimension: ResourceDimension::Texture2D,
+            misc_flag: if is_cubemap {
+                MiscFlags::TEXTURE_CUBE
             } else {
-                0
+                MiscFlags::empty()
             },
-            misc_flags2: 0,
-            format: u32::from(dx10.format).into(),
-            dimension: TEX_DIMENSION::TEX_DIMENSION_TEXTURE2D,
+            array_size: 1,
+            alpha_mode: AlphaMode::Unknown,
         };
-
-        let header = meta.encode_dds_header(DDS_FLAGS::DDS_FLAGS_NONE)?;
-        stream.write_all(&header)?;
+        let header = dx10_header
+            .to_dx9()
+            .map(DdsHeader::Dx9)
+            .unwrap_or(DdsHeader::Dx10(dx10_header));
+        header.write(&mut stream)?;
         self.write_gnrl(stream, options)
-    }
-
-    #[allow(unused)]
-    fn write_gnmf<Out>(&self, stream: &mut Out, options: WriteOptions, gnmf: &GNMF) -> Result<()>
-    where
-        Out: ?Sized + Write,
-    {
-        let metadata: TexMetadata = gnmf.try_into()?;
-        let header = metadata.encode_dds_header(DDS_FLAGS::DDS_FLAGS_NONE)?;
-        stream.write_all(&header)?;
-
-        let mut bytes_buffer = Vec::new();
-        let options: ChunkCompressionOptions = options.into();
-        let mut unswizzled_bytes = Vec::new();
-        let mut width = metadata.width;
-        let mut height = metadata.height;
-        let block_size = gnmf.block_size()?;
-        for chunk in self {
-            let mut offset = 0;
-            let Some(mips) = chunk.mips.as_ref() else {
-                return Err(Error::FormatMismatch);
-            };
-            let swizzled_bytes = if chunk.is_compressed() {
-                bytes_buffer.clear();
-                chunk.decompress_into(&mut bytes_buffer, &options)?;
-                &bytes_buffer
-            } else {
-                chunk.as_bytes()
-            };
-            for _ in mips.clone() {
-                let pitch =
-                    metadata
-                        .format
-                        .compute_pitch(width, height, CP_FLAGS::CP_FLAGS_NONE)?;
-                swizzle::ps4::unswizzle(
-                    &swizzled_bytes[offset..offset + pitch.slice],
-                    &mut unswizzled_bytes,
-                    width,
-                    height,
-                    block_size,
-                );
-                stream.write_all(&unswizzled_bytes)?;
-                offset += pitch.slice;
-                width = usize::max(1, width / 2);
-                height = usize::max(1, height / 2);
-            }
-        }
-
-        Ok(())
     }
 
     fn write_gnrl<Out>(&self, stream: &mut Out, options: WriteOptions) -> Result<()>
@@ -1528,7 +1047,9 @@ impl<'bytes, 'this> IntoIterator for &'this mut File<'bytes> {
 
 #[cfg(test)]
 mod tests {
+    use super::{AlphaMode, DdsDx10Header, DdsHeader, DxgiFormat, GNMF};
     use crate::fo4::File;
+    use core::num::NonZeroU32;
 
     #[test]
     fn default_state() {
@@ -1536,5 +1057,17 @@ mod tests {
         assert!(f.is_empty());
         assert!(f.as_slice().is_empty());
         assert!(!f.is_full());
+    }
+
+    #[test]
+    fn gnmf_metadata_roundtrips_through_a_dds_header() {
+        let header = DdsHeader::Dx10(
+            DdsDx10Header::new_cube_map(256, 256, DxgiFormat::BC1_UNORM)
+                .with_mipmap_count(NonZeroU32::new(9).unwrap())
+                .with_alpha_mode(AlphaMode::Unknown),
+        );
+        let gnmf = GNMF::try_from(&header).unwrap();
+
+        assert_eq!(DdsHeader::try_from(&gnmf).unwrap(), header);
     }
 }
