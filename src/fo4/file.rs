@@ -1285,8 +1285,8 @@ impl<'bytes> File<'bytes> {
             let mips = try_clamp(range.start)?..=try_clamp(range.end - 1)?;
             let mut bytes = Vec::new();
             for image in &images[range] {
-                let offset = usize::try_from(image.offset)?;
-                let len = usize::try_from(image.len)?;
+                let offset: usize = image.offset.try_into()?;
+                let len: usize = image.len.try_into()?;
                 let start = data_offset
                     .checked_add(offset)
                     .ok_or(Error::IntegralOverflow)?;
@@ -1304,6 +1304,7 @@ impl<'bytes> File<'bytes> {
 
         let chunks = if let Some(images_len) = NonZeroUsize::new(images.len()) {
             if metadata.is_cube_map() {
+                // don't chunk cubemaps
                 let chunk = chunk_from_mips(0..images_len.get())?;
                 [chunk].into_iter().collect()
             } else {
@@ -1311,25 +1312,30 @@ impl<'bytes> File<'bytes> {
                     options.mip_chunk_width.try_into()?,
                     options.mip_chunk_height.try_into()?,
                 );
-                let pitch = pixel_info
+                let pitch: usize = pixel_info
                     .surface_bytes(pitch_size)
-                    .ok_or(Error::IntegralOverflow)?;
+                    .ok_or(Error::IntegralOverflow)?
+                    .try_into()?;
 
                 let mut v = Vec::with_capacity(4);
-                let mut size = 0_u64;
+                let mut size: usize = 0;
                 let mut start = 0;
                 let mut stop = 0;
                 loop {
                     let image = &images[stop];
+                    let image_size: usize = image.len.try_into()?;
                     if size == 0
-                        || size.checked_add(image.len).ok_or(Error::IntegralOverflow)? < pitch
+                        || size
+                            .checked_add(image_size)
+                            .ok_or(Error::IntegralOverflow)?
+                            < pitch
                     {
-                        size += image.len;
+                        size += image_size;
                     } else {
                         let chunk = chunk_from_mips(start..stop)?;
                         v.push(chunk);
                         start = stop;
-                        size = image.len;
+                        size = image_size;
                     }
 
                     if v.len() == 3 {
@@ -1365,7 +1371,7 @@ impl<'bytes> File<'bytes> {
         In: ?Sized + Source<'bytes>,
     {
         let data = stream.as_bytes();
-        let file_len = u64::try_from(data.len())?;
+        let file_len: u64 = data.len().try_into()?;
         let mut reader = Cursor::new(data);
         let parse_options = ParseOptions::new_permissive(Some(file_len));
         let meta = DdsHeader::read(&mut reader, &parse_options)
@@ -1385,13 +1391,8 @@ impl<'bytes> File<'bytes> {
             tile_mode: 8,
         };
 
-        let chunks = Self::make_chunks(
-            data,
-            usize::try_from(reader.position())?,
-            &meta,
-            layout,
-            options,
-        )?;
+        let chunks =
+            Self::make_chunks(data, reader.position().try_into()?, &meta, layout, options)?;
         Ok(Self {
             chunks,
             header: header.into(),
@@ -1404,7 +1405,7 @@ impl<'bytes> File<'bytes> {
         In: ?Sized + Source<'bytes>,
     {
         let data = stream.as_bytes();
-        let file_len = u64::try_from(data.len())?;
+        let file_len: u64 = data.len().try_into()?;
         let mut reader = Cursor::new(data);
         let parse_options = ParseOptions::new_permissive(Some(file_len));
         let metadata = DdsHeader::read(&mut reader, &parse_options)
@@ -1419,15 +1420,15 @@ impl<'bytes> File<'bytes> {
 
         let mut chunks = Self::make_chunks(
             data,
-            usize::try_from(reader.position())?,
+            reader.position().try_into()?,
             &metadata,
             layout,
             options,
         )?;
         let pixel_info = layout.pixel_info();
         let mut scratch_buffer = Vec::new();
-        let mut width: usize = metadata.width().try_into()?;
-        let mut height: usize = metadata.height().try_into()?;
+        let mut width = metadata.width();
+        let mut height = metadata.height();
         let block_size = gnmf.block_size()?;
 
         for chunk in &mut chunks {
@@ -1435,22 +1436,21 @@ impl<'bytes> File<'bytes> {
             let mut unswizzled_bytes = Vec::new();
             let mut offset = 0;
             for _ in mips.clone() {
-                let pitch = usize::try_from(
-                    pixel_info
-                        .surface_bytes(Size::new(width.try_into()?, height.try_into()?))
-                        .ok_or(Error::IntegralOverflow)?,
-                )?;
+                let pitch: usize = pixel_info
+                    .surface_bytes(Size::new(width, height))
+                    .ok_or(Error::IntegralOverflow)?
+                    .try_into()?;
                 swizzle::ps4::swizzle(
                     &chunk.as_bytes()[offset..offset + pitch],
                     &mut scratch_buffer,
-                    width,
-                    height,
+                    width.try_into()?,
+                    height.try_into()?,
                     block_size,
                 );
                 unswizzled_bytes.extend_from_slice(&scratch_buffer);
                 offset += pitch;
-                width = usize::max(1, width / 2);
-                height = usize::max(1, height / 2);
+                width = u32::max(1, width / 2);
+                height = u32::max(1, height / 2);
             }
             chunk.bytes = CompressableBytes::from_owned(unswizzled_bytes.into_boxed_slice(), None);
         }
@@ -1481,7 +1481,8 @@ impl<'bytes> File<'bytes> {
             width: dx10.width.into(),
             depth: None,
             mipmap_count: NonZeroU32::new(dx10.mip_count.into()).ok_or(Error::NotImplemented)?,
-            dxgi_format: DxgiFormat::try_from(u32::from(dx10.format))
+            dxgi_format: u32::from(dx10.format)
+                .try_into()
                 .map_err(Error::InvalidFormat)?,
             resource_dimension: ResourceDimension::Texture2D,
             misc_flag: if is_cubemap {
@@ -1517,8 +1518,8 @@ impl<'bytes> File<'bytes> {
         let mut bytes_buffer = Vec::new();
         let options: ChunkCompressionOptions = options.into();
         let mut unswizzled_bytes = Vec::new();
-        let mut width: usize = metadata.width().try_into()?;
-        let mut height: usize = metadata.height().try_into()?;
+        let mut width = metadata.width();
+        let mut height = metadata.height();
         let block_size = gnmf.block_size()?;
 
         for chunk in self {
@@ -1534,22 +1535,21 @@ impl<'bytes> File<'bytes> {
                 chunk.as_bytes()
             };
             for _ in mips.clone() {
-                let pitch = usize::try_from(
-                    pixel_info
-                        .surface_bytes(Size::new(width.try_into()?, height.try_into()?))
-                        .ok_or(Error::IntegralOverflow)?,
-                )?;
+                let pitch: usize = pixel_info
+                    .surface_bytes(Size::new(width, height))
+                    .ok_or(Error::IntegralOverflow)?
+                    .try_into()?;
                 swizzle::ps4::unswizzle(
                     &swizzled_bytes[offset..offset + pitch],
                     &mut unswizzled_bytes,
-                    width,
-                    height,
+                    width.try_into()?,
+                    height.try_into()?,
                     block_size,
                 );
                 stream.write_all(&unswizzled_bytes)?;
                 offset += pitch;
-                width = usize::max(1, width / 2);
-                height = usize::max(1, height / 2);
+                width = u32::max(1, width / 2);
+                height = u32::max(1, height / 2);
             }
         }
 

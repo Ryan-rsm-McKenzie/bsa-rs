@@ -229,6 +229,7 @@ impl Chunk<'_> {
         let end = start
             .checked_add(decompressed_len)
             .ok_or(Error::IntegralOverflow)?;
+        // LZ4 writes into a fixed slice, so the Vec must be resized before passing its tail.
         out.resize(end, 0);
 
         match lz4::decompress(self.as_bytes(), &mut out[start..]) {
