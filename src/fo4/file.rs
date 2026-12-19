@@ -1225,13 +1225,13 @@ impl<'bytes> File<'bytes> {
         }
     }
 
-    pub fn write<Out>(&self, stream: &mut Out, options: &WriteOptions) -> Result<()>
+    pub fn write<Out>(&self, mut stream: &mut Out, options: &WriteOptions) -> Result<()>
     where
         Out: ?Sized + Write,
     {
         match &self.header {
             Header::GNRL => self.write_gnrl(stream, *options),
-            Header::DX10(x) => self.write_dx10(stream, *options, *x),
+            Header::DX10(x) => self.write_dx10(&mut stream, *options, *x),
             Header::GNMF(_) => Err(Error::NotImplemented), //self.write_gnmf(stream, *options, x)?,
         }
     }
@@ -1471,9 +1471,9 @@ impl<'bytes> File<'bytes> {
         Ok([chunk].into_iter().collect())
     }
 
-    fn write_dx10<Out>(&self, mut stream: &mut Out, options: WriteOptions, dx10: DX10) -> Result<()>
+    fn write_dx10<Out>(&self, stream: &mut Out, options: WriteOptions, dx10: DX10) -> Result<()>
     where
-        Out: ?Sized + Write,
+        Out: Write,
     {
         let is_cubemap = (dx10.flags & 1) != 0;
         let meta = DdsDx10Header {
@@ -1497,23 +1497,18 @@ impl<'bytes> File<'bytes> {
             .to_dx9()
             .map(DdsHeader::Dx9)
             .unwrap_or(DdsHeader::Dx10(meta));
-        header.write(&mut stream)?;
+        header.write(stream)?;
         self.write_gnrl(stream, options)
     }
 
     #[allow(unused)]
-    fn write_gnmf<Out>(
-        &self,
-        mut stream: &mut Out,
-        options: WriteOptions,
-        gnmf: &GNMF,
-    ) -> Result<()>
+    fn write_gnmf<Out>(&self, stream: &mut Out, options: WriteOptions, gnmf: &GNMF) -> Result<()>
     where
-        Out: ?Sized + Write,
+        Out: Write,
     {
         let metadata: DdsHeader = gnmf.try_into()?;
         let layout = DataLayout::from_header(&metadata)?;
-        metadata.write(&mut stream)?;
+        metadata.write(stream)?;
         let pixel_info = layout.pixel_info();
         let mut bytes_buffer = Vec::new();
         let options: ChunkCompressionOptions = options.into();
