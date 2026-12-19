@@ -179,10 +179,12 @@ impl Chunk<'_> {
             return Err(Error::AlreadyDecompressed);
         };
 
-        out.reserve_exact(decompressed_len);
         let out_len = match options.compression_format {
-            CompressionFormat::Zip => self.decompress_into_zlib(out),
-            CompressionFormat::LZ4 => self.decompress_into_lz4(out),
+            CompressionFormat::Zip => {
+                out.reserve_exact(decompressed_len);
+                self.decompress_into_zlib(out)
+            }
+            CompressionFormat::LZ4 => self.decompress_into_lz4(out, decompressed_len),
         }?;
 
         if out_len == decompressed_len {
@@ -222,9 +224,24 @@ impl Chunk<'_> {
         Ok(())
     }
 
-    fn decompress_into_lz4(&self, out: &mut [u8]) -> Result<usize> {
-        let len = lz4::decompress(self.as_bytes(), out)?;
-        Ok(len)
+    fn decompress_into_lz4(&self, out: &mut Vec<u8>, decompressed_len: usize) -> Result<usize> {
+        let start = out.len();
+        let end = start
+            .checked_add(decompressed_len)
+            .ok_or(Error::IntegralOverflow)?;
+        // LZ4 writes into a fixed slice, so the Vec must be resized before passing its tail.
+        out.resize(end, 0);
+
+        match lz4::decompress(self.as_bytes(), &mut out[start..]) {
+            Ok(len) => {
+                out.truncate(start + len);
+                Ok(len)
+            }
+            Err(error) => {
+                out.truncate(start);
+                Err(error.into())
+            }
+        }
     }
 
     fn decompress_into_zlib(&self, out: &mut Vec<u8>) -> Result<usize> {
@@ -236,7 +253,8 @@ impl Chunk<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::Chunk;
+    use super::{Chunk, CompressionFormat, CompressionOptions};
+    use crate::CompressableFrom as _;
 
     #[test]
     fn default_state() {
@@ -246,5 +264,20 @@ mod tests {
         assert!(c.is_decompressed());
         assert_eq!(c.len(), 0);
         assert_eq!(c.mips, None);
+    }
+
+    #[test]
+    fn lz4_decompression_appends_to_the_output_vector() {
+        let contents = b"Starfield texture data";
+        let chunk = Chunk::from_decompressed(contents.to_vec().into_boxed_slice());
+        let options = CompressionOptions::builder()
+            .compression_format(CompressionFormat::LZ4)
+            .build();
+        let compressed = chunk.compress(&options).unwrap();
+        let mut output = b"prefix".to_vec();
+
+        compressed.decompress_into(&mut output, &options).unwrap();
+
+        assert_eq!(output, [b"prefix".as_slice(), contents].concat());
     }
 }

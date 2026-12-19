@@ -71,7 +71,6 @@ pub use self::{
 };
 
 use core::num::TryFromIntError;
-use directxtex::HResultError;
 use std::io;
 
 #[non_exhaustive]
@@ -87,7 +86,7 @@ pub enum Error {
     DecompressionSizeMismatch { expected: usize, actual: usize },
 
     #[error("error while working with a dds file")]
-    DX10(#[from] HResultError),
+    Dds(#[from] dds::DecodingError),
 
     #[error("attempted to write in a format that does not match a file/chunk")]
     FormatMismatch,
