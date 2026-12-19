@@ -578,8 +578,8 @@ mod tests {
     use crate::{
         cc,
         fo4::{
-            Archive, ArchiveKey, ArchiveOptions, CompressionFormat, Error, File, FileHeader,
-            FileReadOptions, Format, Version,
+            Archive, ArchiveKey, ArchiveOptions, ChunkCompressionOptions, CompressionFormat, Error,
+            File, FileHeader, FileReadOptions, FileWriteOptions, Format, Version,
         },
         prelude::*,
         Borrowed, CompressionResult,
@@ -967,6 +967,42 @@ mod tests {
             let copy_header = get_header(&copy);
             assert_eq!(original_header, copy_header);
             assert_eq!(&original[header_size..], &copy[header_size..]);
+
+            let mut lz4_archive = archive.clone();
+            let lz4_chunk_options = ChunkCompressionOptions::builder()
+                .compression_format(CompressionFormat::LZ4)
+                .build();
+            for chunk in lz4_archive
+                .get_mut(&ArchiveKey::from(file_name))
+                .context("failed to get a mutable file from the archive")?
+                .iter_mut()
+            {
+                *chunk = chunk.compress(&lz4_chunk_options)?;
+            }
+
+            let lz4_archive_options = ArchiveOptions::builder()
+                .format(Format::DX10)
+                .version(Version::v3)
+                .compression_format(CompressionFormat::LZ4)
+                .strings(true)
+                .build();
+            let mut lz4_archive_bytes = Vec::new();
+            lz4_archive.write(&mut lz4_archive_bytes, &lz4_archive_options)?;
+            let (lz4_archive, lz4_read_options) = Archive::read(Borrowed(&lz4_archive_bytes[..]))?;
+            assert_eq!(
+                lz4_read_options.compression_format(),
+                CompressionFormat::LZ4
+            );
+
+            let lz4_file = lz4_archive
+                .get(&ArchiveKey::from(file_name))
+                .context("failed to get the LZ4-compressed file from the archive")?;
+            let lz4_write_options = FileWriteOptions::builder()
+                .compression_format(CompressionFormat::LZ4)
+                .build();
+            let mut lz4_copy = Vec::new();
+            lz4_file.write(&mut lz4_copy, &lz4_write_options)?;
+            assert_eq!(lz4_copy, copy);
         }
 
         let copy = {
